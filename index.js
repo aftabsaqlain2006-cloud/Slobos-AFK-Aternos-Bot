@@ -979,6 +979,8 @@ app.post("/start", (req, res) => {
   if (botRunning) return res.json({ success: false, msg: "Already running" });
 
   botRunning = true;
+  yieldingToPlayers = false;
+  stopPlayerWatch();
   createBot();
   addLog("[Control] Bot started");
 
@@ -989,6 +991,8 @@ app.post("/stop", (req, res) => {
   if (!botRunning) return res.json({ success: false, msg: "Already stopped" });
 
   botRunning = false;
+  yieldingToPlayers = false;
+  stopPlayerWatch();
 
   if (bot) {
     bot.end();
@@ -1136,6 +1140,96 @@ let reconnectTimeoutId = null;
 let connectionTimeoutId = null;
 let isReconnecting = false;
 
+// ============================================================
+// PLAYER DETECTION - leave when a real player joins,
+// rejoin when the server is empty again
+// ============================================================
+const mcProtocol = require("minecraft-protocol");
+const playerDetection = config["player-detection"] || {};
+const PLAYER_DETECTION_ENABLED = playerDetection.enabled !== false;
+const PLAYER_CHECK_INTERVAL = playerDetection["check-interval"] || 20000;
+
+let yieldingToPlayers = false; // true while bot is offline because players are on
+let playerWatchTimer = null;
+
+function getOtherPlayers(b) {
+  if (!b || !b.players) return [];
+  return Object.keys(b.players).filter((name) => name !== b.username);
+}
+
+function leaveForPlayers(names) {
+  if (!PLAYER_DETECTION_ENABLED || yieldingToPlayers || !bot) return;
+  yieldingToPlayers = true;
+  addLog(`[Players] ${names.join(", ")} online - bot is leaving the server.`);
+  try {
+    bot.quit("Player joined");
+  } catch (_) {
+    /* already closed */
+  }
+}
+
+function pingServer() {
+  return new Promise((resolve) => {
+    const botVersion =
+      config.server.version && config.server.version.trim() !== ""
+        ? config.server.version
+        : undefined;
+    mcProtocol.ping(
+      {
+        host: config.server.ip,
+        port: config.server.port,
+        version: botVersion,
+        closeTimeout: 10000,
+      },
+      (err, res) => resolve(err ? null : res),
+    );
+  });
+}
+
+function startPlayerWatch() {
+  stopPlayerWatch();
+  addLog(
+    `[Players] Waiting for everyone to leave (checking every ${PLAYER_CHECK_INTERVAL / 1000}s)...`,
+  );
+
+  const check = async () => {
+    playerWatchTimer = null;
+    if (!yieldingToPlayers || !botRunning) return;
+
+    const res = await pingServer();
+    if (!yieldingToPlayers || !botRunning) return;
+
+    const online = res && res.players ? res.players.online : null;
+    const max = res && res.players ? res.players.max : 0;
+    const versionName =
+      res && res.version && res.version.name
+        ? String(res.version.name).toLowerCase()
+        : "";
+    const serverOffline = !res || max === 0 || versionName.includes("offline");
+
+    if (serverOffline) {
+      addLog("[Players] Server is offline or unreachable - will keep checking.");
+    } else if (online === 0) {
+      addLog("[Players] Server is empty - rejoining.");
+      yieldingToPlayers = false;
+      botState.reconnectAttempts = 0;
+      createBot();
+      return;
+    }
+
+    playerWatchTimer = setTimeout(check, PLAYER_CHECK_INTERVAL);
+  };
+
+  playerWatchTimer = setTimeout(check, PLAYER_CHECK_INTERVAL);
+}
+
+function stopPlayerWatch() {
+  if (playerWatchTimer) {
+    clearTimeout(playerWatchTimer);
+    playerWatchTimer = null;
+  }
+}
+
 function clearBotTimeouts() {
   if (reconnectTimeoutId) {
     clearTimeout(reconnectTimeoutId);
@@ -1278,6 +1372,22 @@ function createBot() {
 
       initializeModules(bot, mcData, defaultMove);
 
+      // Player detection: leave if real players are already on, or when one joins
+      if (PLAYER_DETECTION_ENABLED) {
+        const thisBot = bot;
+        setTimeout(() => {
+          if (bot !== thisBot || !botState.connected) return;
+          const others = getOtherPlayers(thisBot);
+          if (others.length > 0) leaveForPlayers(others);
+        }, 3000); // give the tab list a moment to fill in
+
+        thisBot.on("playerJoined", (player) => {
+          if (bot !== thisBot || !botState.connected) return;
+          if (!player || player.username === thisBot.username) return;
+          leaveForPlayers([player.username]);
+        });
+      }
+
       // Attempt creative mode (only works if bot has OP and enabled in settings)
       setTimeout(() => {
         if (bot && botState.connected && config.server["try-creative"]) {
@@ -1351,7 +1461,13 @@ function createBot() {
         );
       }
 
-      // ALWAYS reconnect — bot must never leave the server
+      // Left on purpose because a player joined: wait for the server to empty instead
+      if (yieldingToPlayers) {
+        startPlayerWatch();
+        return;
+      }
+
+      // Otherwise reconnect as usual
       scheduleReconnect();
     });
 
@@ -1369,6 +1485,12 @@ function createBot() {
 
 function scheduleReconnect() {
   clearBotTimeouts();
+
+  // While players are online the player watcher decides when to rejoin
+  if (yieldingToPlayers) {
+    if (!playerWatchTimer) startPlayerWatch();
+    return;
+  }
 
   // FIX: don't stack reconnect if already waiting
   if (isReconnecting) {
