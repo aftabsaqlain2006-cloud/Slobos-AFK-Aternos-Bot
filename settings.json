@@ -81,5 +81,9 @@
   },
   "chat": {
     "respond": true
+  },
+  "player-detection": {
+    "enabled": true,
+    "check-interval": 20000
   }
 }
