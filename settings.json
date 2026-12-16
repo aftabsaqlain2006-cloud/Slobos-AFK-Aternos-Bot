@@ -6,7 +6,7 @@
     "type": "offline"
   },
   "server": {
-    "ip": "TheTurd.aternos.me:33416",
+    "ip": "TheTurd.aternos.me",
     "port": 33416,
     "version": "",
     "try-creative": false
